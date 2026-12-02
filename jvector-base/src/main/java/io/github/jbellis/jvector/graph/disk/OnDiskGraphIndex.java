@@ -40,7 +40,9 @@ import java.util.ArrayList;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.ByteVectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorBlockLayout;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -87,6 +89,8 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
     final int inlineBlockSize; // total size of all inline elements contributed by features
     /** Placement of base-layer records. */
     final L0Layout l0Layout;
+    /** Where the full-resolution vectors sit, for scoring them in place; null when the graph has none. */
+    private final VectorBlockLayout fullVectorLayout;
     final Map<FeatureId, ? extends Feature> features;
     final EnumMap<FeatureId, Integer> inlineOffsets;
     // The features again, for reporting their live totals without allocating an iterator.
@@ -132,6 +136,7 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         int recordBytes = L0Layout.recordBytes(inlineBlockSize, layerInfo.get(0).degree);
         var alignment = (PageAlignment) features.get(FeatureId.PAGE_ALIGNMENT);
         this.l0Layout = alignment == null ? L0Layout.unaligned(recordBytes) : L0Layout.aligned(recordBytes, alignment.pageBytes());
+        this.fullVectorLayout = fullVectorLayout();
         var loadedNeighbors = loadInMemoryLayers(reader);
         inMemoryNeighbors = loadedNeighbors.cache;
         LoadedCache<Int2ObjectHashMap<FusedFeature.InlineSource>> loadedSources = null;
@@ -327,6 +332,23 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
      */
     public static OnDiskGraphIndex load(ReaderSupplier readerSupplier, long offset) {
         return load(readerSupplier, offset, true);
+    }
+
+    /**
+     * Where the full-resolution vectors sit, as {@link View#getVectorInto} reads them: inline vectors in the layer-0
+     * records (after each record's node id and the inline features before them), otherwise separated vectors stored
+     * one after another. Floats are big-endian, as written. Null when the graph has neither.
+     */
+    private VectorBlockLayout fullVectorLayout() {
+        if (features.containsKey(FeatureId.INLINE_VECTORS)) {
+            long base = neighborsOffset + Integer.BYTES + inlineOffsets.get(FeatureId.INLINE_VECTORS);
+            return new VectorBlockLayout(base, l0Layout.recordsPerGroup, l0Layout.groupBytes, l0Layout.recordBytes, dimension, true);
+        }
+        Feature separated = features.get(FeatureId.SEPARATED_VECTORS);
+        if (separated instanceof SeparatedFeature) {
+            return VectorBlockLayout.strided(((SeparatedFeature) separated).getOffset(), separated.featureSize(), dimension, true);
+        }
+        return null;
     }
 
     /**
@@ -636,9 +658,16 @@ public class OnDiskGraphIndex implements ImmutableGraphIndex, AutoCloseable, Acc
         private VectorFloat<?>[] bulkTargets;
         private final float[] bulkScores = new float[4];
 
-        /** Reads the vectors into ones this view reuses, so scoring in bulk makes no new vector per read. */
+        /**
+         * Scores the vectors where they are when the vector provider can (see {@link VectorUtil#similarityInPlace});
+         * otherwise reads them into vectors this view reuses, so scoring in bulk makes no new vector per read.
+         */
         @Override
         public void similarityTo(VectorFloat<?> query, VectorSimilarityFunction vsf, int[] nodes, int count, float[] results) {
+            // a provider that can read the vectors where they are (a native kernel on a mapped file) scores them there
+            if (fullVectorLayout != null && vsf.compareInPlace(query, reader, fullVectorLayout, nodes, count, results)) {
+                return;
+            }
             if (bulkTargets == null) {
                 bulkTargets = new VectorFloat<?>[4];
                 for (int j = 0; j < 4; j++) {

@@ -88,6 +88,14 @@ public class MemorySegmentReader implements RandomAccessReader {
         this.memory = memory;
     }
 
+    /**
+     * The mapped memory this reader reads, whose offsets are this reader's positions. For native kernels that read
+     * stored vectors in place; it stays valid only while the reader's supplier is open.
+     */
+    public MemorySegment segment() {
+        return memory;
+    }
+
     @Override
     public void seek(long offset) {
         this.position = offset;

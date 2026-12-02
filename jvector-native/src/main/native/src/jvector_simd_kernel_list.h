@@ -63,6 +63,10 @@
     KERNEL_ENTRY(uint64_t, cosine_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
     KERNEL_ENTRY(uint64_t, dot_product_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
     KERNEL_ENTRY(uint64_t, euclidean_f32_x2, (const float *q, const float *t0, const float *t1, size_t length), (q, t0, t1, length)) \
+    /* One query against a list of vectors stored in one block (see jvector_simd_kernels.cpp); bit-identical to single-pair calls. */ \
+    KERNEL_ENTRY(void, cosine_f32_gather, (const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes, size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim, float *out), (q, base, base_offset, per_group, group_bytes, record_bytes, big_endian, nodes, count, dim, out)) \
+    KERNEL_ENTRY(void, dot_product_f32_gather, (const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes, size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim, float *out), (q, base, base_offset, per_group, group_bytes, record_bytes, big_endian, nodes, count, dim, out)) \
+    KERNEL_ENTRY(void, euclidean_f32_gather, (const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes, size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim, float *out), (q, base, base_offset, per_group, group_bytes, record_bytes, big_endian, nodes, count, dim, out)) \
     /* Element-wise arithmetic and reductions */ \
     KERNEL_ENTRY(void, add_in_place_f32, (float *v1, const float *v2, size_t length), (v1, v2, length)) \
     KERNEL_ENTRY(void, add_scalar_in_place_f32, (float *v1, float value, size_t length), (v1, value, length)) \

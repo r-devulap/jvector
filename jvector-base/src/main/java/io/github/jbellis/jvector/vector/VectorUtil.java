@@ -24,6 +24,8 @@
 
 package io.github.jbellis.jvector.vector;
 
+import io.github.jbellis.jvector.disk.RandomAccessReader;
+
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
@@ -120,6 +122,25 @@ public final class VectorUtil {
   public static void squareL2Distance(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {
     checkBulkLengths(q, targets, count, results);
     impl.squareDistance(q, targets, count, results);
+  }
+
+  /**
+   * Scores {@code q} against vectors read in place from {@code reader}; see
+   * {@link VectorUtilSupport#similarityInPlace}. Returns false, having written nothing, when the vectors must be read
+   * instead.
+   *
+   * @throws IllegalArgumentException if {@code count} exceeds {@code nodes} or {@code results}, or the layout's
+   *         dimension differs from the query's
+   */
+  public static boolean similarityInPlace(VectorSimilarityFunction vsf, VectorFloat<?> q, RandomAccessReader reader,
+                                          VectorBlockLayout layout, int[] nodes, int count, float[] results) {
+    if (count > nodes.length || count > results.length) {
+      throw new IllegalArgumentException("count " + count + " exceeds nodes (" + nodes.length + ") or results (" + results.length + ")");
+    }
+    if (layout.dimension() != q.length()) {
+      throw new IllegalArgumentException("vector dimensions differ: " + q.length() + "!=" + layout.dimension());
+    }
+    return impl.similarityInPlace(vsf, q, reader, layout, nodes, count, results);
   }
 
   private static void checkBulkLengths(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results) {

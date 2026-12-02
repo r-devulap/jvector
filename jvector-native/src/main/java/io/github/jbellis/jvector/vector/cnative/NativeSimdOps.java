@@ -1393,6 +1393,120 @@ public class NativeSimdOps {
         }
     }
 
+    private static class cosine_f32_gather {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("cosine_f32_gather");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void cosine_f32_gather(const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes,
+     *     size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim, float *out)
+     * }
+     * Hand-written (keep when regenerating): one downcall scores a whole list of vectors stored in one block.
+     */
+    public static void cosine_f32_gather(MemorySegment q, MemorySegment base, long baseOffset, long perGroup, long groupBytes,
+                                      long recordBytes, int bigEndian, MemorySegment nodes, long count, long dim,
+                                      MemorySegment out) {
+        try {
+            cosine_f32_gather.HANDLE.invokeExact(q, base, baseOffset, perGroup, groupBytes, recordBytes, bigEndian, nodes,
+                    count, dim, out);
+        } catch (Throwable ex$) {
+            throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class dot_product_f32_gather {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("dot_product_f32_gather");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void dot_product_f32_gather(const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes,
+     *     size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim, float *out)
+     * }
+     * Hand-written (keep when regenerating): one downcall scores a whole list of vectors stored in one block.
+     */
+    public static void dot_product_f32_gather(MemorySegment q, MemorySegment base, long baseOffset, long perGroup, long groupBytes,
+                                      long recordBytes, int bigEndian, MemorySegment nodes, long count, long dim,
+                                      MemorySegment out) {
+        try {
+            dot_product_f32_gather.HANDLE.invokeExact(q, base, baseOffset, perGroup, groupBytes, recordBytes, bigEndian, nodes,
+                    count, dim, out);
+        } catch (Throwable ex$) {
+            throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+    private static class euclidean_f32_gather {
+        public static final FunctionDescriptor DESC = FunctionDescriptor.ofVoid(
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_INT,
+            NativeSimdOps.C_POINTER,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_LONG,
+            NativeSimdOps.C_POINTER
+        );
+
+        public static final MemorySegment ADDR = NativeSimdOps.findOrThrow("euclidean_f32_gather");
+
+        public static final MethodHandle HANDLE = Linker.nativeLinker().downcallHandle(ADDR, DESC, Linker.Option.critical(true));
+    }
+
+    /**
+     * {@snippet lang=c :
+     * void euclidean_f32_gather(const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes,
+     *     size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim, float *out)
+     * }
+     * Hand-written (keep when regenerating): one downcall scores a whole list of vectors stored in one block.
+     */
+    public static void euclidean_f32_gather(MemorySegment q, MemorySegment base, long baseOffset, long perGroup, long groupBytes,
+                                      long recordBytes, int bigEndian, MemorySegment nodes, long count, long dim,
+                                      MemorySegment out) {
+        try {
+            euclidean_f32_gather.HANDLE.invokeExact(q, base, baseOffset, perGroup, groupBytes, recordBytes, bigEndian, nodes,
+                    count, dim, out);
+        } catch (Throwable ex$) {
+            throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
     private static class cosine_f32_x2 {
         public static final FunctionDescriptor DESC = FunctionDescriptor.of(
             NativeSimdOps.C_LONG,

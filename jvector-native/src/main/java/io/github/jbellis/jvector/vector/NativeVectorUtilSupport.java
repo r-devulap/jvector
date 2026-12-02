@@ -21,6 +21,8 @@ import java.lang.foreign.ValueLayout;
 import java.nio.ByteOrder;
 import java.util.Objects;
 
+import io.github.jbellis.jvector.disk.MemorySegmentReader;
+import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.quantization.ASHQueryProjection;
 import io.github.jbellis.jvector.vector.cnative.NativeSimdOps;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
@@ -158,6 +160,52 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
         }
         if (i < count) {
             results[i] = squareDistance(q, targets[i]);
+        }
+    }
+
+    /**
+     * Scores the vectors where they are when the reader is a memory mapping: one downcall per list, which reads each
+     * vector in place (byte-swapping jvector's big-endian on-disk floats as it loads them), four targets per pass where
+     * there are registers for it. One downcall per list rather than per target is what lets the kernel take more
+     * targets than a single call's stub allows (see the _gather kernels in jvector_simd_kernels.cpp). The kernel reads
+     * raw memory, so every vector is checked to lie inside the mapping first.
+     */
+    @Override
+    public boolean similarityInPlace(VectorSimilarityFunction vsf, VectorFloat<?> q, RandomAccessReader reader,
+                                     VectorBlockLayout layout, int[] nodes, int count, float[] results) {
+        if (!(reader instanceof MemorySegmentReader mapped)) {
+            return false;
+        }
+        MemorySegment block = mapped.segment();
+        // offsets grow with the ordinal, so the smallest and largest ordinals bound every vector
+        int min = Integer.MAX_VALUE, max = -1;
+        for (int i = 0; i < count; i++) {
+            min = Math.min(min, nodes[i]);
+            max = Math.max(max, nodes[i]);
+        }
+        if (count > 0 && (min < 0 || layout.offset(max) + (long) layout.dimension() * Float.BYTES > block.byteSize())) {
+            return false;
+        }
+        float[] qa = array(q);
+        int bigEndian = layout.bigEndian() ? 1 : 0;
+        switch (vsf) {
+            case DOT_PRODUCT:
+                NativeSimdOps.dot_product_f32_gather(MemorySegment.ofArray(qa), block, layout.baseOffset(), layout.perGroup(),
+                        layout.groupBytes(), layout.recordBytes(), bigEndian, MemorySegment.ofArray(nodes), count, qa.length,
+                        MemorySegment.ofArray(results));
+                return true;
+            case COSINE:
+                NativeSimdOps.cosine_f32_gather(MemorySegment.ofArray(qa), block, layout.baseOffset(), layout.perGroup(),
+                        layout.groupBytes(), layout.recordBytes(), bigEndian, MemorySegment.ofArray(nodes), count, qa.length,
+                        MemorySegment.ofArray(results));
+                return true;
+            case EUCLIDEAN:
+                NativeSimdOps.euclidean_f32_gather(MemorySegment.ofArray(qa), block, layout.baseOffset(), layout.perGroup(),
+                        layout.groupBytes(), layout.recordBytes(), bigEndian, MemorySegment.ofArray(nodes), count, qa.length,
+                        MemorySegment.ofArray(results));
+                return true;
+            default:
+                return false;
         }
     }
 

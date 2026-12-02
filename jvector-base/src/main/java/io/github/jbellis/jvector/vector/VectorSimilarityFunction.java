@@ -24,6 +24,8 @@
 
 package io.github.jbellis.jvector.vector;
 
+import io.github.jbellis.jvector.disk.RandomAccessReader;
+
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 /**
@@ -115,4 +117,28 @@ public enum VectorSimilarityFunction {
    * @param results receives the scores, at least {@code count} long
    */
   public abstract void compare(VectorFloat<?> q, VectorFloat<?>[] targets, int count, float[] results);
+
+  /**
+   * Scores {@code q} against stored vectors read where they are, as {@link #compare(VectorFloat, VectorFloat[], int,
+   * float[])} scores them: see {@link VectorUtil#similarityInPlace}. Returns false, having written nothing, when the
+   * vectors must be read instead.
+   */
+  public boolean compareInPlace(VectorFloat<?> q, RandomAccessReader reader, VectorBlockLayout layout, int[] nodes,
+                                int count, float[] results) {
+    if (!VectorUtil.similarityInPlace(this, q, reader, layout, nodes, count, results)) {
+      return false;
+    }
+    switch (this) {
+      case EUCLIDEAN:
+        for (int i = 0; i < count; i++) results[i] = 1 / (1 + results[i]);
+        break;
+      case DOT_PRODUCT:
+      case COSINE:
+        for (int i = 0; i < count; i++) results[i] = (1 + results[i]) / 2;
+        break;
+      default:
+        throw new AssertionError(this);
+    }
+    return true;
+  }
 }

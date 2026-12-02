@@ -439,32 +439,58 @@ HWY_FLATTEN float euclidean_f32(
 //
 // Vectors of 8 floats or fewer go through the single-pair kernels' narrow capped paths.
 
+// Loads lanes of a target vector. BE (big-endian) targets are byte-swapped in the register as they load: jvector
+// writes floats big-endian on disk, and the gather kernels below read mapped index files in place. A swapped float is
+// the same float, so the arithmetic, and the result, are those of a native-endian copy of the target.
+template <bool BE, class Tag>
+HWY_INLINE hn::Vec<Tag> LoadTarget(Tag tag, const float *HWY_RESTRICT p)
+{
+    if constexpr (BE) {
+        const hn::RebindToUnsigned<Tag> du;
+        return hn::BitCast(tag, hn::ReverseLaneBytes(hn::LoadU(du, reinterpret_cast<const uint32_t *>(p))));
+    } else {
+        return hn::LoadU(tag, p);
+    }
+}
+
+// As LoadTarget, for the first n lanes; the others are zero, as hn::LoadN leaves them.
+template <bool BE, class Tag>
+HWY_INLINE hn::Vec<Tag> LoadTargetN(Tag tag, const float *HWY_RESTRICT p, size_t n)
+{
+    if constexpr (BE) {
+        const hn::RebindToUnsigned<Tag> du;
+        return hn::BitCast(tag, hn::ReverseLaneBytes(hn::LoadN(du, reinterpret_cast<const uint32_t *>(p), n)));
+    } else {
+        return hn::LoadN(tag, p, n);
+    }
+}
+
 // One step of the two-target loops: the slice of q at `at` is loaded once and applied to both targets, each into
 // its own accumulator. The unrolled loops call it once per strided accumulator, in the order the single-pair kernels
 // use. Accumulators are passed by reference rather than kept in an array because Highway vectors are sizeless on
 // SVE and cannot be array elements.
-template <class Tag, class V>
+template <bool BE = false, class Tag, class V>
 HWY_INLINE void DotX2Step(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                           const float *HWY_RESTRICT t1, size_t at, V &acc0, V &acc1)
 {
     const auto vq = hn::LoadU(tag, q + at);
-    acc0 = hn::MulAdd(vq, hn::LoadU(tag, t0 + at), acc0);
-    acc1 = hn::MulAdd(vq, hn::LoadU(tag, t1 + at), acc1);
+    acc0 = hn::MulAdd(vq, LoadTarget<BE>(tag, t0 + at), acc0);
+    acc1 = hn::MulAdd(vq, LoadTarget<BE>(tag, t1 + at), acc1);
 }
 
 // As DotX2Step, accumulating (q - t)^2, with the difference taken as L2SquareDistanceImpl takes it (q minus target).
-template <class Tag, class V>
+template <bool BE = false, class Tag, class V>
 HWY_INLINE void L2X2Step(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                          const float *HWY_RESTRICT t1, size_t at, V &acc0, V &acc1)
 {
     const auto vq = hn::LoadU(tag, q + at);
-    const auto d0 = hn::Sub(vq, hn::LoadU(tag, t0 + at));
-    const auto d1 = hn::Sub(vq, hn::LoadU(tag, t1 + at));
+    const auto d0 = hn::Sub(vq, LoadTarget<BE>(tag, t0 + at));
+    const auto d1 = hn::Sub(vq, LoadTarget<BE>(tag, t1 + at));
     acc0 = hn::MulAdd(d0, d0, acc0);
     acc1 = hn::MulAdd(d1, d1, acc1);
 }
 
-template <class Tag>
+template <bool BE = false, class Tag>
 HWY_INLINE void DotProductX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                                  const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
 {
@@ -473,27 +499,27 @@ HWY_INLINE void DotProductX2Impl(Tag tag, const float *HWY_RESTRICT q, const flo
     auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        DotX2Step(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
-        DotX2Step(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
-        DotX2Step(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
-        DotX2Step(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
+        DotX2Step<BE>(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
+        DotX2Step<BE>(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
+        DotX2Step<BE>(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
+        DotX2Step<BE>(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
     }
     auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
     auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
     for (; ii + lanes <= size; ii += lanes) {
-        DotX2Step(tag, q, t0, t1, ii, acc0, acc1);
+        DotX2Step<BE>(tag, q, t0, t1, ii, acc0, acc1);
     }
     if (ii < size) {
         const size_t rem = size - ii;
         const auto vq = hn::LoadN(tag, q + ii, rem);
-        acc0 = hn::MulAdd(vq, hn::LoadN(tag, t0 + ii, rem), acc0);
-        acc1 = hn::MulAdd(vq, hn::LoadN(tag, t1 + ii, rem), acc1);
+        acc0 = hn::MulAdd(vq, LoadTargetN<BE>(tag, t0 + ii, rem), acc0);
+        acc1 = hn::MulAdd(vq, LoadTargetN<BE>(tag, t1 + ii, rem), acc1);
     }
     out[0] = hn::ReduceSum(tag, acc0);
     out[1] = hn::ReduceSum(tag, acc1);
 }
 
-template <class Tag>
+template <bool BE = false, class Tag>
 HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                                        const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
 {
@@ -502,21 +528,21 @@ HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, con
     auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
     size_t ii = 0;
     for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
-        L2X2Step(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
-        L2X2Step(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
-        L2X2Step(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
-        L2X2Step(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
+        L2X2Step<BE>(tag, q, t0, t1, ii + 0 * lanes, a00, a10);
+        L2X2Step<BE>(tag, q, t0, t1, ii + 1 * lanes, a01, a11);
+        L2X2Step<BE>(tag, q, t0, t1, ii + 2 * lanes, a02, a12);
+        L2X2Step<BE>(tag, q, t0, t1, ii + 3 * lanes, a03, a13);
     }
     auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
     auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
     for (; ii + lanes <= size; ii += lanes) {
-        L2X2Step(tag, q, t0, t1, ii, acc0, acc1);
+        L2X2Step<BE>(tag, q, t0, t1, ii, acc0, acc1);
     }
     if (ii < size) {
         const size_t rem = size - ii;
         const auto vq = hn::LoadN(tag, q + ii, rem);
-        const auto d0 = hn::Sub(vq, hn::LoadN(tag, t0 + ii, rem));
-        const auto d1 = hn::Sub(vq, hn::LoadN(tag, t1 + ii, rem));
+        const auto d0 = hn::Sub(vq, LoadTargetN<BE>(tag, t0 + ii, rem));
+        const auto d1 = hn::Sub(vq, LoadTargetN<BE>(tag, t1 + ii, rem));
         acc0 = hn::MulAdd(d0, d0, acc0);
         acc1 = hn::MulAdd(d1, d1, acc1);
     }
@@ -524,7 +550,7 @@ HWY_INLINE void L2SquareDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, con
     out[1] = hn::ReduceSum(tag, acc1);
 }
 
-template <class Tag>
+template <bool BE = false, class Tag>
 HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const float *HWY_RESTRICT t0,
                                      const float *HWY_RESTRICT t1, size_t size, float *HWY_RESTRICT out)
 {
@@ -534,8 +560,8 @@ HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const
     size_t ii = 0;
     for (; ii + lanes <= size; ii += lanes) {
         const auto va = hn::LoadU(tag, q + ii);
-        const auto v0 = hn::LoadU(tag, t0 + ii);
-        const auto v1 = hn::LoadU(tag, t1 + ii);
+        const auto v0 = LoadTarget<BE>(tag, t0 + ii);
+        const auto v1 = LoadTarget<BE>(tag, t1 + ii);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
         ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
@@ -543,8 +569,8 @@ HWY_INLINE void CosineDistanceX2Impl(Tag tag, const float *HWY_RESTRICT q, const
     if (ii < size) {
         const size_t rem = size - ii;
         const auto va = hn::LoadN(tag, q + ii, rem);
-        const auto v0 = hn::LoadN(tag, t0 + ii, rem);
-        const auto v1 = hn::LoadN(tag, t1 + ii, rem);
+        const auto v0 = LoadTargetN<BE>(tag, t0 + ii, rem);
+        const auto v1 = LoadTargetN<BE>(tag, t1 + ii, rem);
         sum_aa = hn::MulAdd(va, va, sum_aa);
         ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
         ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
@@ -599,6 +625,276 @@ HWY_FLATTEN uint64_t cosine_f32_x2(const float *q, const float *t0, const float 
         s[1] = CosineDistance(q, 0, t1, 0, length);
     }
     return PackTwoScores(s);
+}
+
+// =============================================================================
+// One query against a list of stored vectors, in one downcall
+// =============================================================================
+//
+// Graph search scores a node's neighbors together. When the vectors sit in one block of memory (an on-disk index
+// mapped into memory, or a contiguous in-memory store), Java passes the block and the neighbors' ordinals, and these
+// kernels read every vector in place. One downcall per list puts its cost, and its stub's (four pointers, which C2
+// does not inline), on the whole list rather than on every target, so the loops can take four targets per pass where
+// there are registers for them.
+//
+// Vector i starts base_offset + (n / per_group) * group_bytes + (n % per_group) * record_bytes bytes into base, for
+// n = nodes[i]: per_group records of record_bytes fill a group of group_bytes (an on-disk layout aligned to pages
+// packs several records per page and pads the rest), and per_group = 1 with group_bytes = record_bytes is a plain
+// stride. big_endian selects jvector's on-disk byte order.
+//
+// Every score is BIT-IDENTICAL to the single-pair kernel on the same vector (read native-endian), whatever the count,
+// so results do not depend on how a list is grouped: each target keeps the accumulators of DotProductImpl /
+// L2SquareDistanceImpl / CosineDistanceImpl, and only the loads of q are shared. Four targets keep sixteen
+// accumulators live, so the four-target loops are used only where there are 32 vector registers (AVX-512, AArch64);
+// elsewhere, and for the last one to three targets, the two-target kernels above take pairs, and a lone target goes
+// through them paired with itself. Vectors of 8 floats or fewer go through the single-pair kernels' capped paths.
+#if (HWY_ARCH_X86 && HWY_TARGET <= HWY_AVX3) || HWY_ARCH_ARM
+#define JV_GATHER_X4 1
+#else
+#define JV_GATHER_X4 0
+#endif
+
+#if JV_GATHER_X4
+template <bool BE, class Tag, class V>
+HWY_INLINE void DotX4Step(Tag tag, const float *HWY_RESTRICT q, const float *t0, const float *t1, const float *t2,
+                          const float *t3, size_t at, V &acc0, V &acc1, V &acc2, V &acc3)
+{
+    const auto vq = hn::LoadU(tag, q + at);
+    acc0 = hn::MulAdd(vq, LoadTarget<BE>(tag, t0 + at), acc0);
+    acc1 = hn::MulAdd(vq, LoadTarget<BE>(tag, t1 + at), acc1);
+    acc2 = hn::MulAdd(vq, LoadTarget<BE>(tag, t2 + at), acc2);
+    acc3 = hn::MulAdd(vq, LoadTarget<BE>(tag, t3 + at), acc3);
+}
+
+template <bool BE, class Tag, class V>
+HWY_INLINE void L2X4Step(Tag tag, const float *HWY_RESTRICT q, const float *t0, const float *t1, const float *t2,
+                         const float *t3, size_t at, V &acc0, V &acc1, V &acc2, V &acc3)
+{
+    const auto vq = hn::LoadU(tag, q + at);
+    const auto d0 = hn::Sub(vq, LoadTarget<BE>(tag, t0 + at));
+    const auto d1 = hn::Sub(vq, LoadTarget<BE>(tag, t1 + at));
+    const auto d2 = hn::Sub(vq, LoadTarget<BE>(tag, t2 + at));
+    const auto d3 = hn::Sub(vq, LoadTarget<BE>(tag, t3 + at));
+    acc0 = hn::MulAdd(d0, d0, acc0);
+    acc1 = hn::MulAdd(d1, d1, acc1);
+    acc2 = hn::MulAdd(d2, d2, acc2);
+    acc3 = hn::MulAdd(d3, d3, acc3);
+}
+
+// The unrolled four-target loop shared by dot and L2: Step(at, accumulators of the four targets), called in the
+// order DotProductImpl / L2SquareDistanceImpl use, then each target's accumulators combined as they combine them.
+// Tail(ii, rem, accumulators) adds the partial last slice.
+template <class Tag, class StepFn, class TailFn>
+HWY_INLINE void Unrolled4(Tag tag, size_t size, StepFn step, TailFn tail, float *HWY_RESTRICT out)
+{
+    const size_t lanes = hn::Lanes(tag);
+    auto a00 = hn::Zero(tag), a01 = hn::Zero(tag), a02 = hn::Zero(tag), a03 = hn::Zero(tag);
+    auto a10 = hn::Zero(tag), a11 = hn::Zero(tag), a12 = hn::Zero(tag), a13 = hn::Zero(tag);
+    auto a20 = hn::Zero(tag), a21 = hn::Zero(tag), a22 = hn::Zero(tag), a23 = hn::Zero(tag);
+    auto a30 = hn::Zero(tag), a31 = hn::Zero(tag), a32 = hn::Zero(tag), a33 = hn::Zero(tag);
+    size_t ii = 0;
+    for (; ii + 4 * lanes <= size; ii += 4 * lanes) {
+        step(ii + 0 * lanes, a00, a10, a20, a30);
+        step(ii + 1 * lanes, a01, a11, a21, a31);
+        step(ii + 2 * lanes, a02, a12, a22, a32);
+        step(ii + 3 * lanes, a03, a13, a23, a33);
+    }
+    auto acc0 = hn::Add(hn::Add(a00, a01), hn::Add(a02, a03));
+    auto acc1 = hn::Add(hn::Add(a10, a11), hn::Add(a12, a13));
+    auto acc2 = hn::Add(hn::Add(a20, a21), hn::Add(a22, a23));
+    auto acc3 = hn::Add(hn::Add(a30, a31), hn::Add(a32, a33));
+    for (; ii + lanes <= size; ii += lanes) {
+        step(ii, acc0, acc1, acc2, acc3);
+    }
+    if (ii < size) {
+        tail(ii, size - ii, acc0, acc1, acc2, acc3);
+    }
+    out[0] = hn::ReduceSum(tag, acc0);
+    out[1] = hn::ReduceSum(tag, acc1);
+    out[2] = hn::ReduceSum(tag, acc2);
+    out[3] = hn::ReduceSum(tag, acc3);
+}
+
+template <bool BE, class Tag>
+HWY_INLINE void DotProductX4Impl(Tag tag, const float *HWY_RESTRICT q, const float *t0, const float *t1,
+                                 const float *t2, const float *t3, size_t size, float *HWY_RESTRICT out)
+{
+    using V = hn::Vec<Tag>;
+    Unrolled4(tag, size,
+        [&](size_t at, V &c0, V &c1, V &c2, V &c3) { DotX4Step<BE>(tag, q, t0, t1, t2, t3, at, c0, c1, c2, c3); },
+        [&](size_t at, size_t rem, V &c0, V &c1, V &c2, V &c3) {
+            const auto vq = hn::LoadN(tag, q + at, rem);
+            c0 = hn::MulAdd(vq, LoadTargetN<BE>(tag, t0 + at, rem), c0);
+            c1 = hn::MulAdd(vq, LoadTargetN<BE>(tag, t1 + at, rem), c1);
+            c2 = hn::MulAdd(vq, LoadTargetN<BE>(tag, t2 + at, rem), c2);
+            c3 = hn::MulAdd(vq, LoadTargetN<BE>(tag, t3 + at, rem), c3);
+        }, out);
+}
+
+template <bool BE, class Tag>
+HWY_INLINE void L2SquareDistanceX4Impl(Tag tag, const float *HWY_RESTRICT q, const float *t0, const float *t1,
+                                       const float *t2, const float *t3, size_t size, float *HWY_RESTRICT out)
+{
+    using V = hn::Vec<Tag>;
+    Unrolled4(tag, size,
+        [&](size_t at, V &c0, V &c1, V &c2, V &c3) { L2X4Step<BE>(tag, q, t0, t1, t2, t3, at, c0, c1, c2, c3); },
+        [&](size_t at, size_t rem, V &c0, V &c1, V &c2, V &c3) {
+            const auto vq = hn::LoadN(tag, q + at, rem);
+            const auto d0 = hn::Sub(vq, LoadTargetN<BE>(tag, t0 + at, rem));
+            const auto d1 = hn::Sub(vq, LoadTargetN<BE>(tag, t1 + at, rem));
+            const auto d2 = hn::Sub(vq, LoadTargetN<BE>(tag, t2 + at, rem));
+            const auto d3 = hn::Sub(vq, LoadTargetN<BE>(tag, t3 + at, rem));
+            c0 = hn::MulAdd(d0, d0, c0);
+            c1 = hn::MulAdd(d1, d1, c1);
+            c2 = hn::MulAdd(d2, d2, c2);
+            c3 = hn::MulAdd(d3, d3, c3);
+        }, out);
+}
+
+// Cosine has no unrolled loop (CosineDistanceImpl has none): one shared sum of q*q, and q*t, t*t per target.
+template <bool BE, class Tag>
+HWY_INLINE void CosineDistanceX4Impl(Tag tag, const float *HWY_RESTRICT q, const float *t0, const float *t1,
+                                     const float *t2, const float *t3, size_t size, float *HWY_RESTRICT out)
+{
+    const size_t lanes = hn::Lanes(tag);
+    auto aa = hn::Zero(tag);
+    auto ab0 = hn::Zero(tag), ab1 = hn::Zero(tag), ab2 = hn::Zero(tag), ab3 = hn::Zero(tag);
+    auto bb0 = hn::Zero(tag), bb1 = hn::Zero(tag), bb2 = hn::Zero(tag), bb3 = hn::Zero(tag);
+    auto step = [&](hn::Vec<Tag> va, hn::Vec<Tag> v0, hn::Vec<Tag> v1, hn::Vec<Tag> v2, hn::Vec<Tag> v3) {
+        aa = hn::MulAdd(va, va, aa);
+        ab0 = hn::MulAdd(va, v0, ab0); bb0 = hn::MulAdd(v0, v0, bb0);
+        ab1 = hn::MulAdd(va, v1, ab1); bb1 = hn::MulAdd(v1, v1, bb1);
+        ab2 = hn::MulAdd(va, v2, ab2); bb2 = hn::MulAdd(v2, v2, bb2);
+        ab3 = hn::MulAdd(va, v3, ab3); bb3 = hn::MulAdd(v3, v3, bb3);
+    };
+    size_t ii = 0;
+    for (; ii + lanes <= size; ii += lanes) {
+        step(hn::LoadU(tag, q + ii), LoadTarget<BE>(tag, t0 + ii), LoadTarget<BE>(tag, t1 + ii),
+             LoadTarget<BE>(tag, t2 + ii), LoadTarget<BE>(tag, t3 + ii));
+    }
+    if (ii < size) {
+        const size_t rem = size - ii;
+        step(hn::LoadN(tag, q + ii, rem), LoadTargetN<BE>(tag, t0 + ii, rem), LoadTargetN<BE>(tag, t1 + ii, rem),
+             LoadTargetN<BE>(tag, t2 + ii, rem), LoadTargetN<BE>(tag, t3 + ii, rem));
+    }
+    const float a = hn::ReduceSum(tag, aa);
+    out[0] = hn::ReduceSum(tag, ab0) / sqrtf(a * hn::ReduceSum(tag, bb0));
+    out[1] = hn::ReduceSum(tag, ab1) / sqrtf(a * hn::ReduceSum(tag, bb1));
+    out[2] = hn::ReduceSum(tag, ab2) / sqrtf(a * hn::ReduceSum(tag, bb2));
+    out[3] = hn::ReduceSum(tag, ab3) / sqrtf(a * hn::ReduceSum(tag, bb3));
+}
+#endif // JV_GATHER_X4
+
+// Where vectors start in the block (see the section comment).
+struct VectorBlock {
+    const char *base;
+    size_t per_group, group_bytes, record_bytes;
+
+    HWY_INLINE const float *at(int32_t node) const
+    {
+        const size_t n = static_cast<uint32_t>(node);
+        const size_t offset = per_group == 1 ? n * group_bytes : n / per_group * group_bytes + n % per_group * record_bytes;
+        return reinterpret_cast<const float *>(base + offset);
+    }
+};
+
+struct DotOps {
+    template <bool BE, class Tag> static HWY_INLINE void X2(Tag t, const float *q, const float *a, const float *b, size_t n, float *o) { DotProductX2Impl<BE>(t, q, a, b, n, o); }
+#if JV_GATHER_X4
+    template <bool BE, class Tag> static HWY_INLINE void X4(Tag t, const float *q, const float *a, const float *b, const float *c, const float *d, size_t n, float *o) { DotProductX4Impl<BE>(t, q, a, b, c, d, n, o); }
+#endif
+    static HWY_INLINE float One(const float *q, const float *t, size_t n) { return DotProduct(q, 0, t, 0, n); }
+};
+
+struct L2Ops {
+    template <bool BE, class Tag> static HWY_INLINE void X2(Tag t, const float *q, const float *a, const float *b, size_t n, float *o) { L2SquareDistanceX2Impl<BE>(t, q, a, b, n, o); }
+#if JV_GATHER_X4
+    template <bool BE, class Tag> static HWY_INLINE void X4(Tag t, const float *q, const float *a, const float *b, const float *c, const float *d, size_t n, float *o) { L2SquareDistanceX4Impl<BE>(t, q, a, b, c, d, n, o); }
+#endif
+    static HWY_INLINE float One(const float *q, const float *t, size_t n) { return L2SquareDistance(q, 0, t, 0, n); }
+};
+
+struct CosOps {
+    template <bool BE, class Tag> static HWY_INLINE void X2(Tag t, const float *q, const float *a, const float *b, size_t n, float *o) { CosineDistanceX2Impl<BE>(t, q, a, b, n, o); }
+#if JV_GATHER_X4
+    template <bool BE, class Tag> static HWY_INLINE void X4(Tag t, const float *q, const float *a, const float *b, const float *c, const float *d, size_t n, float *o) { CosineDistanceX4Impl<BE>(t, q, a, b, c, d, n, o); }
+#endif
+    static HWY_INLINE float One(const float *q, const float *t, size_t n) { return CosineDistance(q, 0, t, 0, n); }
+};
+
+template <class Ops, bool BE>
+HWY_INLINE void GatherImpl(const float *q, const VectorBlock &block, const int32_t *nodes, size_t count, size_t dim,
+                           float *out)
+{
+    size_t i = 0;
+    if (dim > 8) {
+        const hn::ScalableTag<float> tag;
+#if JV_GATHER_X4
+        for (; i + 4 <= count; i += 4) {
+            Ops::template X4<BE>(tag, q, block.at(nodes[i]), block.at(nodes[i + 1]), block.at(nodes[i + 2]),
+                                 block.at(nodes[i + 3]), dim, out + i);
+        }
+#endif
+        for (; i + 2 <= count; i += 2) {
+            Ops::template X2<BE>(tag, q, block.at(nodes[i]), block.at(nodes[i + 1]), dim, out + i);
+        }
+        if (i < count) {
+            // A lone target paired with itself: each slot computes exactly what the single-pair kernel does.
+            float s[2];
+            const float *t = block.at(nodes[i]);
+            Ops::template X2<BE>(tag, q, t, t, dim, s);
+            out[i] = s[0];
+        }
+        return;
+    }
+    for (; i < count; i++) {
+        const float *t = block.at(nodes[i]);
+        float swapped[8];
+        if constexpr (BE) {
+            for (size_t k = 0; k < dim; k++) {
+                uint32_t bits;
+                memcpy(&bits, t + k, sizeof(bits));
+                bits = __builtin_bswap32(bits);
+                memcpy(&swapped[k], &bits, sizeof(bits));
+            }
+            t = swapped;
+        }
+        out[i] = Ops::One(q, t, dim);
+    }
+}
+
+template <class Ops>
+HWY_INLINE void Gather(const float *q, const void *base, size_t base_offset, size_t per_group, size_t group_bytes,
+                       size_t record_bytes, int32_t big_endian, const int32_t *nodes, size_t count, size_t dim,
+                       float *out)
+{
+    const VectorBlock block{static_cast<const char *>(base) + base_offset, per_group, group_bytes, record_bytes};
+    if (big_endian) {
+        GatherImpl<Ops, true>(q, block, nodes, count, dim, out);
+    } else {
+        GatherImpl<Ops, false>(q, block, nodes, count, dim, out);
+    }
+}
+
+HWY_FLATTEN void dot_product_f32_gather(const float *q, const void *base, size_t base_offset, size_t per_group,
+                                        size_t group_bytes, size_t record_bytes, int32_t big_endian,
+                                        const int32_t *nodes, size_t count, size_t dim, float *out)
+{
+    Gather<DotOps>(q, base, base_offset, per_group, group_bytes, record_bytes, big_endian, nodes, count, dim, out);
+}
+
+HWY_FLATTEN void euclidean_f32_gather(const float *q, const void *base, size_t base_offset, size_t per_group,
+                                      size_t group_bytes, size_t record_bytes, int32_t big_endian,
+                                      const int32_t *nodes, size_t count, size_t dim, float *out)
+{
+    Gather<L2Ops>(q, base, base_offset, per_group, group_bytes, record_bytes, big_endian, nodes, count, dim, out);
+}
+
+HWY_FLATTEN void cosine_f32_gather(const float *q, const void *base, size_t base_offset, size_t per_group,
+                                   size_t group_bytes, size_t record_bytes, int32_t big_endian,
+                                   const int32_t *nodes, size_t count, size_t dim, float *out)
+{
+    Gather<CosOps>(q, base, base_offset, per_group, group_bytes, record_bytes, big_endian, nodes, count, dim, out);
 }
 
 // Keep the centroid scan native so even tiny PQ subvectors need only one downcall.

@@ -24,6 +24,7 @@
 
 package io.github.jbellis.jvector.vector;
 
+import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.quantization.ASHQueryProjection;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
@@ -345,6 +346,20 @@ public interface VectorUtilSupport {
     for (int i = 0; i < count; i++) {
       results[i] = squareDistance(q, targets[i]);
     }
+  }
+
+  /**
+   * Scores {@code q} against vectors stored in {@code reader}, reading them where they are: for each {@code i < count},
+   * {@code results[i]} is the raw score of {@code vsf}'s function (dot product, cosine, or squared distance, as the bulk
+   * methods return) against the vector of {@code nodes[i]}, which {@code layout} places in the reader. Each result must
+   * equal the one the two-argument method returns for the same vector.
+   * <p>
+   * Returns false, having written nothing, when this implementation cannot read {@code reader} in place, or a vector
+   * would lie outside it; the caller then reads the vectors itself. The default always returns false.
+   */
+  default boolean similarityInPlace(VectorSimilarityFunction vsf, VectorFloat<?> q, RandomAccessReader reader,
+                                    VectorBlockLayout layout, int[] nodes, int count, float[] results) {
+    return false;
   }
 
   /**

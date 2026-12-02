@@ -16,6 +16,8 @@
 
 package io.github.jbellis.jvector.vector;
 
+import io.github.jbellis.jvector.disk.MemorySegmentReader;
+import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -403,4 +405,212 @@ class Panama22VectorUtilSupport extends PanamaVectorUtilSupport {
         return s0.lanewise(VectorOperators.ADD, s1).lanewise(VectorOperators.ADD, s2.lanewise(VectorOperators.ADD, s3)).reduceLanes(VectorOperators.ADD);
     }
 
+    // ---------------------------------------------------------------------------------------------------------------
+    // Scoring stored vectors in place
+    //
+    // On a memory-mapped on-disk graph (MemorySegmentReader) the vectors are read straight from the mapping, four
+    // targets per pass, instead of being copied into heap arrays first. Each loop below is the heap bulk kernel of
+    // PanamaVectorUtilSupport (dotProduct4, squareDistance4, cosine4) with its target loads reading the mapping, so
+    // every score equals the one the two-argument method returns, as the heap bulk methods' scores do. Targets those
+    // kernels would not take (vectors too short for them, and the last count % 4) are read into a scratch vector and
+    // scored pair by pair, as the heap bulk methods score them.
+    // ---------------------------------------------------------------------------------------------------------------
+
+    private static final VectorSpecies<Float> IP_S = FloatVector.SPECIES_PREFERRED;
+    private static final ValueLayout.OfFloat BE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+    private static final ValueLayout.OfFloat NATIVE_FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.nativeOrder());
+    private static final ThreadLocal<float[][]> IP_SCRATCH = ThreadLocal.withInitial(() -> new float[1][0]);
+
+    /**
+     * The mapping {@code reader} reads, when every vector of {@code nodes[0..count)} lies inside it; otherwise null.
+     * Offsets grow with the ordinal, so the smallest and largest ordinals bound every vector.
+     */
+    static MemorySegment mappedBlock(RandomAccessReader reader, VectorBlockLayout layout, int[] nodes, int count) {
+        if (!(reader instanceof MemorySegmentReader mapped)) {
+            return null;
+        }
+        MemorySegment block = mapped.segment();
+        int min = Integer.MAX_VALUE, max = -1;
+        for (int i = 0; i < count; i++) {
+            min = Math.min(min, nodes[i]);
+            max = Math.max(max, nodes[i]);
+        }
+        if (count > 0 && (min < 0 || layout.offset(max) + (long) layout.dimension() * Float.BYTES > block.byteSize())) {
+            return null;
+        }
+        return block;
+    }
+
+    @Override
+    public boolean similarityInPlace(VectorSimilarityFunction vsf, VectorFloat<?> q, RandomAccessReader reader,
+                                     VectorBlockLayout layout, int[] nodes, int count, float[] results) {
+        MemorySegment block = mappedBlock(reader, layout, nodes, count);
+        if (block == null) {
+            return false;
+        }
+        float[] qa = ((FloatArray) q).array();
+        int length = qa.length;
+        ValueLayout.OfFloat floats = layout.bigEndian() ? BE_FLOAT : NATIVE_FLOAT;
+        ByteOrder order = floats.order();
+        // the lengths the heap bulk methods send through their four-target kernels
+        boolean four;
+        switch (vsf) {
+            case DOT_PRODUCT: four = length >= 2 * IP_S.length(); break;
+            case EUCLIDEAN: four = length > IP_S.length(); break;
+            case COSINE: four = true; break;
+            default: return false;
+        }
+        int i = 0;
+        if (four) {
+            for (; i + 4 <= count; i += 4) {
+                long o0 = layout.offset(nodes[i]), o1 = layout.offset(nodes[i + 1]);
+                long o2 = layout.offset(nodes[i + 2]), o3 = layout.offset(nodes[i + 3]);
+                switch (vsf) {
+                    case DOT_PRODUCT: dotProduct4(qa, block, o0, o1, o2, o3, order, floats, length, results, i); break;
+                    case EUCLIDEAN: squareDistance4(qa, block, o0, o1, o2, o3, order, floats, length, results, i); break;
+                    default: cosine4(qa, block, o0, o1, o2, o3, order, floats, length, results, i); break;
+                }
+            }
+        }
+        if (i < count) {
+            float[][] holder = IP_SCRATCH.get();
+            if (holder[0].length != length) holder[0] = new float[length];
+            var target = new ArrayVectorFloat(holder[0]);
+            for (; i < count; i++) {
+                MemorySegment.copy(block, floats, layout.offset(nodes[i]), holder[0], 0, length);
+                switch (vsf) {
+                    case DOT_PRODUCT: results[i] = dotProduct(q, target); break;
+                    case EUCLIDEAN: results[i] = squareDistance(q, target); break;
+                    default: results[i] = cosine(q, target); break;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** PanamaVectorUtilSupport.dotProduct4, its targets read from {@code block} at {@code o0..o3}. */
+    private static void dotProduct4(float[] q, MemorySegment block, long o0, long o1, long o2, long o3, ByteOrder order,
+                                    ValueLayout.OfFloat floats, int length, float[] results, int at) {
+        int vectorLength = IP_S.length();
+        var e0 = FloatVector.zero(IP_S);
+        var e1 = e0; var e2 = e0; var e3 = e0;
+        var o0v = e0; var o1v = e0; var o2v = e0; var o3v = e0;
+        int i = 0;
+        for (; i + 2 * vectorLength <= length; i += 2 * vectorLength) {
+            long b = 4L * i, c = 4L * (i + vectorLength);
+            var a = FloatVector.fromArray(IP_S, q, i);
+            e0 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o0 + b, order), e0);
+            e1 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o1 + b, order), e1);
+            e2 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o2 + b, order), e2);
+            e3 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o3 + b, order), e3);
+            a = FloatVector.fromArray(IP_S, q, i + vectorLength);
+            o0v = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o0 + c, order), o0v);
+            o1v = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o1 + c, order), o1v);
+            o2v = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o2 + c, order), o2v);
+            o3v = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o3 + c, order), o3v);
+        }
+        e0 = e0.lanewise(VectorOperators.ADD, o0v); e1 = e1.lanewise(VectorOperators.ADD, o1v);
+        e2 = e2.lanewise(VectorOperators.ADD, o2v); e3 = e3.lanewise(VectorOperators.ADD, o3v);
+        if (i + vectorLength <= length) {
+            long b = 4L * i;
+            var a = FloatVector.fromArray(IP_S, q, i);
+            e0 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o0 + b, order), e0);
+            e1 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o1 + b, order), e1);
+            e2 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o2 + b, order), e2);
+            e3 = a.lanewise(VectorOperators.FMA, FloatVector.fromMemorySegment(IP_S, block, o3 + b, order), e3);
+            i += vectorLength;
+        }
+        float tail0 = 0, tail1 = 0, tail2 = 0, tail3 = 0;
+        for (; i < length; i++) {
+            float a = q[i];
+            long b = 4L * i;
+            tail0 += a * block.get(floats, o0 + b);
+            tail1 += a * block.get(floats, o1 + b);
+            tail2 += a * block.get(floats, o2 + b);
+            tail3 += a * block.get(floats, o3 + b);
+        }
+        results[at] = e0.reduceLanes(VectorOperators.ADD) + tail0;
+        results[at + 1] = e1.reduceLanes(VectorOperators.ADD) + tail1;
+        results[at + 2] = e2.reduceLanes(VectorOperators.ADD) + tail2;
+        results[at + 3] = e3.reduceLanes(VectorOperators.ADD) + tail3;
+    }
+
+    /** PanamaVectorUtilSupport.squareDistance4, its targets read from {@code block} at {@code o0..o3}. */
+    private static void squareDistance4(float[] q, MemorySegment block, long o0, long o1, long o2, long o3, ByteOrder order,
+                                        ValueLayout.OfFloat floats, int length, float[] results, int at) {
+        var s0 = FloatVector.zero(IP_S);
+        var s1 = s0; var s2 = s0; var s3 = s0;
+        int vectorizedLength = IP_S.loopBound(length);
+        int i = 0;
+        for (; i < vectorizedLength; i += IP_S.length()) {
+            long b = 4L * i;
+            var a = FloatVector.fromArray(IP_S, q, i);
+            var d0 = a.lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(IP_S, block, o0 + b, order));
+            var d1 = a.lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(IP_S, block, o1 + b, order));
+            var d2 = a.lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(IP_S, block, o2 + b, order));
+            var d3 = a.lanewise(VectorOperators.SUB, FloatVector.fromMemorySegment(IP_S, block, o3 + b, order));
+            s0 = d0.lanewise(VectorOperators.FMA, d0, s0);
+            s1 = d1.lanewise(VectorOperators.FMA, d1, s1);
+            s2 = d2.lanewise(VectorOperators.FMA, d2, s2);
+            s3 = d3.lanewise(VectorOperators.FMA, d3, s3);
+        }
+        float r0 = s0.reduceLanes(VectorOperators.ADD);
+        float r1 = s1.reduceLanes(VectorOperators.ADD);
+        float r2 = s2.reduceLanes(VectorOperators.ADD);
+        float r3 = s3.reduceLanes(VectorOperators.ADD);
+        for (; i < length; i++) {
+            float a = q[i];
+            long b = 4L * i;
+            var d0 = a - block.get(floats, o0 + b); r0 += d0 * d0;
+            var d1 = a - block.get(floats, o1 + b); r1 += d1 * d1;
+            var d2 = a - block.get(floats, o2 + b); r2 += d2 * d2;
+            var d3 = a - block.get(floats, o3 + b); r3 += d3 * d3;
+        }
+        results[at] = r0;
+        results[at + 1] = r1;
+        results[at + 2] = r2;
+        results[at + 3] = r3;
+    }
+
+    /** PanamaVectorUtilSupport.cosine4, its targets read from {@code block} at {@code o0..o3}. */
+    private static void cosine4(float[] q, MemorySegment block, long o0, long o1, long o2, long o3, ByteOrder order,
+                                ValueLayout.OfFloat floats, int length, float[] results, int at) {
+        var qq = FloatVector.zero(IP_S);
+        var s0 = qq; var s1 = qq; var s2 = qq; var s3 = qq;
+        var n0 = qq; var n1 = qq; var n2 = qq; var n3 = qq;
+        int vectorizedLength = IP_S.loopBound(length);
+        for (int i = 0; i < vectorizedLength; i += IP_S.length()) {
+            long b = 4L * i;
+            var a = FloatVector.fromArray(IP_S, q, i);
+            var b0 = FloatVector.fromMemorySegment(IP_S, block, o0 + b, order);
+            var b1 = FloatVector.fromMemorySegment(IP_S, block, o1 + b, order);
+            var b2 = FloatVector.fromMemorySegment(IP_S, block, o2 + b, order);
+            var b3 = FloatVector.fromMemorySegment(IP_S, block, o3 + b, order);
+            qq = a.lanewise(VectorOperators.FMA, a, qq);
+            s0 = a.lanewise(VectorOperators.FMA, b0, s0); n0 = b0.lanewise(VectorOperators.FMA, b0, n0);
+            s1 = a.lanewise(VectorOperators.FMA, b1, s1); n1 = b1.lanewise(VectorOperators.FMA, b1, n1);
+            s2 = a.lanewise(VectorOperators.FMA, b2, s2); n2 = b2.lanewise(VectorOperators.FMA, b2, n2);
+            s3 = a.lanewise(VectorOperators.FMA, b3, s3); n3 = b3.lanewise(VectorOperators.FMA, b3, n3);
+        }
+        float aMagnitude = qq.reduceLanes(VectorOperators.ADD);
+        float sum0 = s0.reduceLanes(VectorOperators.ADD), b0Magnitude = n0.reduceLanes(VectorOperators.ADD);
+        float sum1 = s1.reduceLanes(VectorOperators.ADD), b1Magnitude = n1.reduceLanes(VectorOperators.ADD);
+        float sum2 = s2.reduceLanes(VectorOperators.ADD), b2Magnitude = n2.reduceLanes(VectorOperators.ADD);
+        float sum3 = s3.reduceLanes(VectorOperators.ADD), b3Magnitude = n3.reduceLanes(VectorOperators.ADD);
+        for (int i = vectorizedLength; i < length; i++) {
+            float a = q[i];
+            long b = 4L * i;
+            float t0 = block.get(floats, o0 + b), t1 = block.get(floats, o1 + b);
+            float t2 = block.get(floats, o2 + b), t3 = block.get(floats, o3 + b);
+            aMagnitude += a * a;
+            sum0 += a * t0; b0Magnitude += t0 * t0;
+            sum1 += a * t1; b1Magnitude += t1 * t1;
+            sum2 += a * t2; b2Magnitude += t2 * t2;
+            sum3 += a * t3; b3Magnitude += t3 * t3;
+        }
+        results[at] = (float) (sum0 / Math.sqrt(aMagnitude * b0Magnitude));
+        results[at + 1] = (float) (sum1 / Math.sqrt(aMagnitude * b1Magnitude));
+        results[at + 2] = (float) (sum2 / Math.sqrt(aMagnitude * b2Magnitude));
+        results[at + 3] = (float) (sum3 / Math.sqrt(aMagnitude * b3Magnitude));
+    }
 }

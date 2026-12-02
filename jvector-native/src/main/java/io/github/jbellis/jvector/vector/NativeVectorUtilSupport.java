@@ -21,7 +21,6 @@ import java.lang.foreign.ValueLayout;
 import java.nio.ByteOrder;
 import java.util.Objects;
 
-import io.github.jbellis.jvector.disk.MemorySegmentReader;
 import io.github.jbellis.jvector.disk.RandomAccessReader;
 import io.github.jbellis.jvector.quantization.ASHQueryProjection;
 import io.github.jbellis.jvector.vector.cnative.NativeSimdOps;
@@ -173,17 +172,8 @@ class NativeVectorUtilSupport extends Panama22VectorUtilSupport
     @Override
     public boolean similarityInPlace(VectorSimilarityFunction vsf, VectorFloat<?> q, RandomAccessReader reader,
                                      VectorBlockLayout layout, int[] nodes, int count, float[] results) {
-        if (!(reader instanceof MemorySegmentReader mapped)) {
-            return false;
-        }
-        MemorySegment block = mapped.segment();
-        // offsets grow with the ordinal, so the smallest and largest ordinals bound every vector
-        int min = Integer.MAX_VALUE, max = -1;
-        for (int i = 0; i < count; i++) {
-            min = Math.min(min, nodes[i]);
-            max = Math.max(max, nodes[i]);
-        }
-        if (count > 0 && (min < 0 || layout.offset(max) + (long) layout.dimension() * Float.BYTES > block.byteSize())) {
+        MemorySegment block = mappedBlock(reader, layout, nodes, count);
+        if (block == null) {
             return false;
         }
         float[] qa = array(q);

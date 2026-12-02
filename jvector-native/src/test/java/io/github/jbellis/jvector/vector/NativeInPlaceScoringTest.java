@@ -41,7 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * On a memory-mapped on-disk graph, the native provider scores full-resolution vectors where they are, and gets
  * exactly the scores of reading each vector and scoring it pair by pair: inline vectors with unaligned and
- * page-aligned records (several records per page, and records larger than a page), and separated vectors.
+ * page-aligned records (several records per page, and records larger than a page), and separated vectors. The Panama
+ * support (Panama22VectorUtilSupport) reads them in place too, and must match its own pair-by-pair scores.
  */
 class NativeInPlaceScoringTest {
     private static final int N = 300;
@@ -93,6 +94,7 @@ class NativeInPlaceScoringTest {
             assertTrue(scoresInPlace(index, view), where + ": the native provider did not score in place");
             int[] nodes = new int[40];
             float[] got = new float[nodes.length + 2];
+            checkPanama(index, view, vectors, random, where);
             for (var vsf : FUNCTIONS) {
                 for (int trial = 0; trial < 20; trial++) {
                     var q = randomVector(vts, random, dim);
@@ -110,6 +112,43 @@ class NativeInPlaceScoringTest {
                 }
             }
         }
+    }
+
+    /** Panama22VectorUtilSupport, reading the same mapped graph in place, against its own pair-by-pair scores. */
+    private static void checkPanama(OnDiskGraphIndex index, OnDiskGraphIndex.View view, List<VectorFloat<?>> vectors,
+                                    Random random, String where) throws Exception {
+        var panama = new Panama22VectorUtilSupport();
+        var heap = new ArrayVectorProvider();
+        var layout = (VectorBlockLayout) field(OnDiskGraphIndex.class, "fullVectorLayout").get(index);
+        var reader = (io.github.jbellis.jvector.disk.RandomAccessReader) field(OnDiskGraphIndex.View.class, "reader").get(view);
+        int dim = layout.dimension();
+        var copies = new ArrayList<VectorFloat<?>>();
+        for (var v : vectors) copies.add(heap.createFloatVector(((MemorySegmentVectorFloat) v).array().clone()));
+        int[] nodes = new int[40];
+        float[] got = new float[nodes.length];
+        for (var vsf : FUNCTIONS) {
+            for (int trial = 0; trial < 20; trial++) {
+                var q = heap.createFloatVector(dim);
+                for (int k = 0; k < dim; k++) q.set(k, (float) random.nextGaussian());
+                int count = random.nextInt(nodes.length + 1);
+                for (int i = 0; i < count; i++) nodes[i] = random.nextInt(N);
+                assertTrue(panama.similarityInPlace(vsf, q, reader, layout, nodes, count, got), where + ": Panama did not score in place");
+                for (int i = 0; i < count; i++) {
+                    var t = copies.get(nodes[i]);
+                    float want = vsf == VectorSimilarityFunction.DOT_PRODUCT ? panama.dotProduct(q, t)
+                            : vsf == VectorSimilarityFunction.COSINE ? panama.cosine(q, t) : panama.squareDistance(q, t);
+                    int at = i;
+                    assertEquals(Float.floatToRawIntBits(want), Float.floatToRawIntBits(got[i]),
+                            () -> "Panama, " + where + ", " + vsf + ", node " + nodes[at]);
+                }
+            }
+        }
+    }
+
+    private static java.lang.reflect.Field field(Class<?> type, String name) throws Exception {
+        var f = type.getDeclaredField(name);
+        f.setAccessible(true);
+        return f;
     }
 
     /** Whether the view's bulk scoring goes through the in-place kernels: score node 0 through them directly. */

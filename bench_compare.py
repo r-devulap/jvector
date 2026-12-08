@@ -18,7 +18,8 @@ of them. This is checked before the first run.
 Refs: branch, tag, commit SHA, pr:<number>, or <github user>:<branch>. Branches are fetched on every run.
 A commit SHA is searched for on every branch of --repo-url, then on every branch of r-devulap/jvector.
 Finished runs are keyed by commit, settings, JDK and CPU, and are skipped on re-run (--fresh redoes them).
-Outputs in --out: one plot per (FP32|PQ, metric), build_time_<metric>.png, results.csv, summary.txt, meta.json.
+Outputs in --out: throughput, latency and build-time plots per (FP32|PQ, metric), results.csv, summary.txt,
+meta.json. Plotted speed-ups are against the first of --refs; the last one is drawn solid.
 Protected datasets (dpr-gemma-1m) need --catalog /path/to/protected-catalog.yaml and S3 credentials.
 """
 import argparse
@@ -490,43 +491,88 @@ def ensure_matplotlib(work_dir):
     os.execv(py, [py] + sys.argv)
 
 
-COLORS = {"panama": "#f47230", "native": "#257de0"}
+COLORS = {"panama": "#257de0", "native": "#f47230"}
 MARKERS = {"panama": "o", "native": "s"}
-PROVIDER_NAMES = {"panama": "Panama (Java Vector API)", "native": "native (Highway)"}
+PROVIDER_NAMES = {"panama": "Panama (Java Vector API)", "native": "native (Google Highway)"}
+SHORT_NAMES = {"panama": "Panama", "native": "native"}
 STYLES = ["-", "--", ":", "-."]
+GREY = "#666666"
 
 
-def header_lines(meta, group, metric):
-    """Condensed setup: machine, benchmark settings, commits. group is None for the build-time plot."""
-    m, t = meta["machine"], meta.get("threads")
+def header_lines(meta, family, build):
+    """Condensed setup: machine and commits, threads, benchmark settings, how to read the speed-ups."""
+    m, t, refs = meta["machine"], meta.get("threads"), meta["refs"]
     cpu = re.sub(r"\s+", " ", re.sub(r"\(R\)|\(TM\)|CPU|@.*$", "", m["cpu"])).strip()
     jdk = re.search(r'version "([^"]+)"', m["java"])
     simd = "AVX-512" if "avx512f" in m["simd"] else "AVX2" if "avx2" in m["simd"] else "SVE" if "sve" in m["simd"] \
         else "NEON" if "asimd" in m["simd"] else "?"
-    machine = (f"{cpu} ({simd}) · {m['cpus']} vCPU · {m['mem_gb']:.0f} GB · JDK {jdk.group(1) if jdk else '?'} · "
-               f"heap {meta['xmx']}" + (f" · {meta['jvm_args']}" if meta["jvm_args"] else ""))
-    settings = f"M={meta['degree']} · efC={meta['ef']} · overflow {meta['overflow'].rstrip('f')}"
-    if group and group != "fp32":
-        settings += f" · PQ mFactor {group.split('mf')[1]}, k={meta['pq_k']}, FP32 rerank"
-    if group:
-        settings += f" · top-{meta['topk']} · overquery {meta['overquery']}"
+    commits = "  |  ".join(f"{r['label']} = {r['sha'][:8]}" for r in reversed(refs))
+    lines = [f"{cpu} ({simd}) · {m['cpus']} vCPU · {m['mem_gb']:.0f} GB · JDK {jdk.group(1) if jdk else '?'} · "
+             f"heap {meta['xmx']}" + (f" · {meta['jvm_args']}" if meta["jvm_args"] else ""), commits]
     if t:
-        settings += f" · threads: build {t['build']}" + (f", latency {t['latency']}, QPS {t['qps']}" if group else "")
-    settings += f" · median of {meta['rounds']}"
-    # line styles identify the commits in the curve plots; bars have none
-    commits = "     ".join((f"{STYLES[i % 4]} " if group and len(meta["refs"]) > 1 else "") +
-                          f"{r['label']} = {r['sha'][:8]}" for i, r in enumerate(meta["refs"]))
-    return [machine, settings, commits]
+        lines.append(f"Threads: index build {t['build']} · latency {t['latency']} (one query at a time) · "
+                     f"QPS {t['qps']} (concurrent queries)")
+    settings = f"Graph M={meta['degree']}, efConstruction={meta['ef']}, overflow {meta['overflow'].rstrip('f')}"
+    if family == "pq":
+        settings += f" · PQ k={meta['pq_k']} with FP32 reranking"
+    if not build:
+        settings += f" · top-{meta['topk']} · overquery {str(meta['overquery']).strip('[]')}"
+    lines.append(settings + f" · median of {meta['rounds']} round(s)")
+    notes = ["Lower is better"] if build else []
+    if len(refs) > 1:
+        notes.append(f"× = speed-up vs {refs[0]['label']} (above 1 is faster)")
+    return lines + ([" · ".join(notes)] if notes else [])
 
 
-def new_figure(plt, meta, title, lines, nrow, ncol):
-    head, body = 0.5 + 0.18 * len(lines), 3.5 * nrow
-    width = max(12.0, 4.6 * ncol)
-    fig = plt.figure(figsize=(width, head + body), layout="constrained")
-    top, bottom = fig.subfigures(2, 1, height_ratios=[head, body])
-    top.text(0.01, 1 - 0.08 / head, title, va="top", fontsize=14, fontweight="bold")
-    top.text(0.01, 1 - 0.4 / head, "\n".join(lines), va="top", fontsize=9, color="#444444", linespacing=1.4)
-    return fig, bottom, bottom.subplots(nrow, ncol, squeeze=False)
+def new_figure(plt, meta, title, lines, handles, rows, ncol, row_height):
+    """Header with the legend at its right (below it if narrow), then one subfigure of ncol panels per row."""
+    width = max(12.0, 5.0 * ncol)
+    wide = width >= 15
+    head = 0.75 + 0.2 * len(lines) + (0 if wide else 0.22 * len(handles))
+    fig = plt.figure(figsize=(width, head + row_height * rows), layout="constrained")
+    subs = fig.subfigures(rows + 1, 1, height_ratios=[head] + [row_height] * rows, squeeze=False)[:, 0]
+    top = subs[0]
+    top.text(0.015, 1 - 0.2 / head, title, va="top", fontsize=16, fontweight="bold")
+    top.text(0.015, 1 - 0.6 / head, "\n".join(lines), va="top", fontsize=9.5, color=GREY, linespacing=1.5)
+    top.legend(handles=handles, loc="upper right" if wide else "lower left",
+               bbox_to_anchor=(0.99, 1 - 0.1 / head) if wide else (0.008, 0), fontsize=9.5, handlelength=3)
+    return fig, subs[1:]
+
+
+def speedups(agg, meta, group, ds, metric, field):
+    """Per non-baseline ref: (label, {provider: median speed-up over overquery points})."""
+    base, out = meta["refs"][0]["label"], []
+    for ref in meta["refs"][1:]:
+        found = {}
+        for p in meta["providers"]:
+            x, y = agg.get((base, group, ds, metric, p)), agg.get((ref["label"], group, ds, metric, p))
+            if not x or not y:
+                continue
+            ratios = [y["curve"][o][field] / c[field] if field == "qps" else c[field] / y["curve"][o][field]
+                      for o, c in x["curve"].items() if o in y["curve"] and c[field] and y["curve"][o][field]]
+            if ratios:
+                found[p] = med(ratios)
+        if found:
+            out.append((ref["label"], found))
+    return out
+
+
+def speedup_title(ax, name, ratios):
+    """Dataset name, with one line per compared ref below it; each ratio is in its provider's color."""
+    from matplotlib.offsetbox import AnchoredOffsetbox, HPacker, TextArea, VPacker
+
+    def text(s, color="#1a1a1a", size=9.5, weight="normal"):
+        return TextArea(s, textprops={"color": color, "fontsize": size, "fontweight": weight})
+
+    rows = [text(name, size=11.5, weight="bold")]
+    for label, found in ratios:
+        parts = [text(label, GREY)] if len(ratios) > 1 else []
+        for p, r in found.items():
+            parts += [text(SHORT_NAMES[p], GREY), text(f"{r:.2f}×", COLORS[p], 10.5, "bold"), text(" ")]
+        rows.append(HPacker(children=parts[:-1], pad=0, sep=4, align="baseline"))
+    ax.add_artist(AnchoredOffsetbox(loc="lower center", child=VPacker(children=rows, pad=0, sep=3, align="center"),
+                                    frameon=False, pad=0, borderpad=0.3, bbox_to_anchor=(0.5, 1.0),
+                                    bbox_transform=ax.transAxes))
 
 
 def plot(out, meta, agg):
@@ -535,73 +581,104 @@ def plot(out, meta, agg):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.patches import Patch
+    from matplotlib.ticker import FuncFormatter
     plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True,
-                         "grid.color": "#e6e6e6", "axes.axisbelow": True, "savefig.dpi": 160, "legend.frameon": False})
+                         "grid.color": "#e6e6e6", "axes.axisbelow": True, "savefig.dpi": 160, "legend.frameon": False,
+                         "axes.edgecolor": "#bbbbbb", "xtick.color": GREY, "ytick.color": GREY,
+                         "axes.labelcolor": GREY})
     refs, provs = meta["refs"], meta["providers"]
-    entries = [(i, r["label"], p) for i, r in enumerate(refs) for p in provs]
-    groups = (["fp32"] if meta["fp32"] else []) + [f"pq-mf{m}" for m in meta["mfactors"] if meta["pq"]]
+    # newest first: the last ref is solid and opaque, the baseline comes last in the legend
+    entries = [(i, r["label"], p) for i, r in enumerate(reversed(refs)) for p in provs]
+    versus = " vs ".join(SHORT_NAMES[p] for p in provs)
+    kilo = FuncFormatter(lambda v, _: f"{v / 1000:g}k" if abs(v) >= 1000 else f"{v:g}")
     written = []
 
-    def save(fig, bottom, handles, name, loc="outside lower center", **style):
-        bottom.legend(handles=handles, loc=loc, ncol=min(len(provs) if len(refs) > 1 else 4, len(handles)), **style)
+    def save(fig, name):
         fig.savefig(os.path.join(out, name))
         plt.close(fig)
         written.append(name)
 
+    families = []
+    if meta["fp32"]:
+        families.append(("fp32", "FP32", meta["fp32"], ["fp32"]))
+    if meta["pq"]:
+        families.append(("pq", "PQ", meta["pq"], [f"pq-mf{m}" for m in meta["mfactors"]]))
+
     for metric in meta["metrics"]:
-        for group in groups:
-            datasets = meta["fp32"] if group == "fp32" else meta["pq"]
-            if not any(k[1] == group and k[3] == metric for k in agg):
+        for family, family_name, datasets, all_groups in families:
+            groups = [g for g in all_groups if any(k[1] == g and k[3] == metric for k in agg)]
+            if not groups:
                 continue
-            fig, bottom, axs = new_figure(plt, meta, f"JVector: {'FP32' if group == 'fp32' else 'PQ'}, "
-                                          f"{METRIC_NAMES[metric]}", header_lines(meta, group, metric), 2,
-                                          len(datasets))
-            for col, ds in enumerate(datasets):
-                for row, (field, ylabel) in enumerate((("qps", "throughput (queries/s)"),
-                                                       ("latency", "mean latency (ms)"))):
-                    ax = axs[row][col]
-                    for i, label, prov in entries:
-                        e = agg.get((label, group, ds, metric, prov))
-                        pts = sorted((c["recall"], c[field]) for c in e["curve"].values()
-                                     if c["recall"] is not None and c[field]) if e else []
-                        if pts:
-                            ax.plot(*zip(*pts), STYLES[i % 4], color=COLORS[prov], marker=MARKERS[prov], lw=1.0, ms=4)
-                    dim = meta.get("dims", {}).get(ds)
-                    ax.set_title(f"{ds}" + (f" ({dim}d)" if dim else ""))
-                    ax.set_xlabel(f"recall@{meta['topk']}")
+            handles = [Line2D([], [], color=COLORS[p], marker=MARKERS[p], ls=STYLES[i % 4], lw=2, ms=7, mec="white",
+                              label=f"JVector with {PROVIDER_NAMES[p]}  ·  {label}") for i, label, p in entries]
+            for field, title, ylabel in (("qps", "Throughput", "throughput (queries/s)"),
+                                         ("latency", "Single-query latency", "mean latency (ms)")):
+                fig, subs = new_figure(
+                    plt, meta, f"{title} vs recall@{meta['topk']}: {versus} ({family_name}, {METRIC_NAMES[metric]})",
+                    header_lines(meta, family, False), handles, len(groups), len(datasets), 4.2)
+                for sub, group in zip(subs, groups):
+                    if family == "pq":
+                        sub.add_artist(Line2D([0.015, 0.985], [1, 1], color="#bbbbbb", lw=0.8,
+                                              transform=sub.transSubfigure))
+                        sub.suptitle(f"mFactor {group.split('mf')[1]}", x=0.015, ha="left", fontsize=13,
+                                     fontweight="bold")
+                    axs = sub.subplots(1, len(datasets), squeeze=False)[0]
+                    for col, (ax, ds) in enumerate(zip(axs, datasets)):
+                        for i, label, prov in entries:
+                            e = agg.get((label, group, ds, metric, prov))
+                            pts = sorted((c["recall"], c[field]) for c in e["curve"].values()
+                                         if c["recall"] is not None and c[field]) if e else []
+                            if pts:
+                                ax.plot(*zip(*pts), STYLES[i % 4], color=COLORS[prov], marker=MARKERS[prov], lw=2,
+                                        ms=7, mec="white")
+                        dim = meta.get("dims", {}).get(ds)
+                        speedup_title(ax, ds + (f" ({dim}d)" if dim else ""),
+                                      speedups(agg, meta, group, ds, metric, field))
+                        ax.set_ylim(bottom=0)
+                        ax.yaxis.set_major_formatter(kilo)
+                        ax.set_xlabel(f"recall@{meta['topk']}")
+                        if col == 0:
+                            ax.set_ylabel(ylabel)
+                save(fig, f"{family}_{field}_{metric}.png")
+
+            patches = [Patch(facecolor=COLORS[p], alpha=max(0.25, 1 - 0.5 * i), hatch="/" * (2 * i) or None,
+                             edgecolor="white", label=f"JVector with {PROVIDER_NAMES[p]}  ·  {label}")
+                       for i, label, p in entries]
+            measures = [("build", "index build time (s)")]
+            if family == "pq":
+                measures.append(("pq", "PQ training + encoding (s)"))
+            fig, subs = new_figure(
+                plt, meta, f"Index build time: {versus} ({family_name}, {METRIC_NAMES[metric]})",
+                header_lines(meta, family, True), patches, len(measures), len(datasets), 4.0)
+            width = 0.84 / len(entries)
+            for sub, (measure, ylabel) in zip(subs, measures):
+                axs = sub.subplots(1, len(datasets), squeeze=False)[0]
+                for col, (ax, ds) in enumerate(zip(axs, datasets)):
+                    for g, group in enumerate(groups):
+                        values = {(label, p): (agg.get((label, group, ds, metric, p)) or {}).get(measure)
+                                  for _, label, p in entries}
+                        for x, (i, label, prov) in enumerate(entries):
+                            if values[(label, prov)]:
+                                ax.bar(g - 0.42 + (x + 0.5) * width, values[(label, prov)], width * 0.92,
+                                       color=COLORS[prov], alpha=max(0.25, 1 - 0.5 * i),
+                                       hatch="/" * (2 * i) or None, edgecolor="white", lw=0.5)
+                        # speed-ups of the last ref against the baseline, stacked over its group of bars
+                        top = max((v for v in values.values() if v), default=0)
+                        base, newest = refs[0]["label"], refs[-1]["label"]
+                        ratios = [(p, values[(base, p)] / values[(newest, p)]) for p in provs
+                                  if len(refs) > 1 and values[(base, p)] and values[(newest, p)]]
+                        for n, (p, r) in enumerate(reversed(ratios)):
+                            ax.annotate(f"{r:.2f}×", (g, top), xytext=(0, 4 + 12 * n), textcoords="offset points",
+                                        ha="center", va="bottom", fontsize=9.5, fontweight="bold", color=COLORS[p])
+                    ax.set_title(ds, fontsize=11.5, fontweight="bold")
+                    ax.set_xticks(range(len(groups)))
+                    ax.set_xticklabels([f"mFactor {g.split('mf')[1]}" if family == "pq" else "FP32" for g in groups])
+                    ax.set_xlim(-0.6, len(groups) - 0.4)
+                    ax.grid(axis="x", visible=False)
+                    ax.margins(y=0.2)
                     if col == 0:
                         ax.set_ylabel(ylabel)
-            handles = [Line2D([], [], color=COLORS[p], marker=MARKERS[p], ls=STYLES[i % 4], lw=1.0, ms=4,
-                              label=f"{label} · {PROVIDER_NAMES[p]}") for i, label, p in entries]
-            save(fig, bottom, handles, f"{group}_{metric}.png")
-
-        columns = [(g, ds) for g in groups for ds in (meta["fp32"] if g == "fp32" else meta["pq"])]
-        if not any(k[3] == metric for k in agg):
-            continue
-        fig, bottom, axs = new_figure(plt, meta, f"JVector: index build time, {METRIC_NAMES[metric]} (lower is better)",
-                                      header_lines(meta, None, metric),
-                                      len(groups), max(len(meta["fp32"]), len(meta["pq"])))
-        for ax in axs.flat:
-            ax.set_visible(False)
-        for group, ds in columns:
-            datasets = meta["fp32"] if group == "fp32" else meta["pq"]
-            ax = axs[groups.index(group)][datasets.index(ds)]
-            ax.set_visible(True)
-            for x, (i, label, prov) in enumerate(entries):
-                e = agg.get((label, group, ds, metric, prov))
-                if e and e["build"]:
-                    ax.bar(x, e["build"], color=COLORS[prov], alpha=1 - 0.2 * (i % 4), hatch="/" * (i % 4) or None,
-                           edgecolor="white")
-                    ax.text(x, e["build"], f"{e['build']:.0f}", ha="center", va="bottom", fontsize=8)
-            ax.set_title(f"{group} · {ds}")
-            ax.set_xticks([])
-            ax.set_ylabel("seconds")
-            ax.margins(y=0.12)
-        handles = [Patch(facecolor=COLORS[p], alpha=1 - 0.2 * (i % 4), hatch="/" * (i % 4) or None, edgecolor="white",
-                         label=f"{label} · {PROVIDER_NAMES[p]}") for i, label, p in entries]
-        # above the panels, where it is read before the bars
-        save(fig, bottom, handles, f"build_time_{metric}.png", "outside upper left", fontsize=11,
-             handlelength=2.4, handleheight=1.4)
+            save(fig, f"build_time_{family}_{metric}.png")
     print(f"plots written to {out}: {', '.join(written) or 'none'}")
 
 
